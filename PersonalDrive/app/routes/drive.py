@@ -330,6 +330,21 @@ def clear_drive():
     return jsonify({'msg': 'ok', 'deleted_count': result})
 
 
+@bp.route('/clear_dir/<int:dir_id>', methods=['DELETE'])
+@jwt_required()
+def clear_directory(dir_id):
+    """清空指定目录：删除其下全部直属文件与子文件夹，目录本身保留（0 表示用户根目录）"""
+    username = get_jwt_identity()
+
+    success, msg, deleted_ids = FileService.clear_directory(username, dir_id)
+    if not success:
+        return jsonify({'msg': msg}), 400
+
+    remove_thumbnail_cache(deleted_ids)
+
+    return jsonify({'msg': 'ok', 'deleted_count': len(deleted_ids)})
+
+
 @bp.route('/delete/<int:file_id>', methods=['DELETE'])
 @jwt_required()
 def delete_file(file_id):
@@ -374,7 +389,7 @@ def delete_file(file_id):
 def new_folder(parent_id, folder_name):
     username = get_jwt_identity()
 
-    success, msg = FileService.create_directory(
+    success, msg, record = FileService.create_directory(
         username=username,
         parent_id=parent_id,
         folder_name=folder_name
@@ -383,7 +398,14 @@ def new_folder(parent_id, folder_name):
     if not success:
         return jsonify({'msg': msg}), 400
 
-    return jsonify({'msg': 'ok'})
+    return jsonify({
+        'msg': 'ok',
+        'id': record.id,
+        'name': record.name,
+        'parent_id': record.parent_id,
+        'is_dir': record.is_dir,
+        'created_at': utc_isoformat(record.created_at)
+    })
 
 @bp.route('/rename', methods=['POST'])
 @jwt_required()

@@ -141,11 +141,71 @@ class FileService:
             return False, str(e)
 
     @staticmethod
+    def clear_directory(username, dir_id):
+        """
+        清空指定目录（目录本身保留）：删除其下全部直属文件与子文件夹。
+        dir_id 为 0 时表示用户根目录。
+        返回 (success, msg, deleted_item_ids)，id 供缩略图缓存清理。
+        """
+        try:
+            if dir_id == 0:
+                base_path = StorageService.get_user_root(username)
+            else:
+                dir_record = File.query.filter_by(
+                    id=dir_id,
+                    username=username,
+                    is_dir=True
+                ).first()
+                if not dir_record:
+                    return False, "Directory not found", []
+                base_path = dir_record.path
+
+            os.makedirs(base_path, exist_ok=True)
+
+            children = File.query.filter_by(username=username, parent_id=dir_id).all()
+            deleted_item_ids = []
+            for child in children:
+                if child.is_dir:
+                    # 收集子目录自身及全部后代 id（供缩略图缓存清理）
+                    related_ids = [child.id]
+                    frontier = [child.id]
+                    while frontier:
+                        rows = File.query.filter(File.parent_id.in_(frontier)).all()
+                        frontier = [row.id for row in rows]
+                        related_ids.extend(frontier)
+
+                    ok, msg = FileService.delete_directory(child)
+                    if not ok:
+                        db.session.rollback()
+                        return False, msg, deleted_item_ids
+                    deleted_item_ids.extend(related_ids)
+                else:
+                    if child.path and os.path.exists(child.path):
+                        os.remove(child.path)
+                    FileService.delete_file_record(child)
+                    deleted_item_ids.append(child.id)
+
+            return True, "ok", deleted_item_ids
+        except Exception as e:
+            db.session.rollback()
+            return False, str(e), []
+
+    @staticmethod
     def create_directory(username, parent_id, folder_name):
+        """创建目录；同名目录已存在时直接返回已有记录（合并语义），避免产生重复记录"""
         try:
             base_path = StorageService.get_parent_path(username, parent_id)
             folder_name = StorageService.sanitize_name(folder_name)
             folder_path = StorageService.ensure_child_path(base_path, os.path.join(base_path, folder_name))
+
+            existing = File.query.filter_by(
+                username=username,
+                parent_id=parent_id,
+                name=folder_name,
+                is_dir=True
+            ).first()
+            if existing:
+                return True, "ok", existing
 
             os.makedirs(folder_path, exist_ok=True)
 
@@ -161,10 +221,10 @@ class FileService:
             db.session.add(record)
             db.session.commit()
 
-            return True, "ok"
+            return True, "ok", record
         except Exception as e:
             db.session.rollback()
-            return False, str(e)
+            return False, str(e), None
 
     @staticmethod
     def _shift_descendant_paths(dir_record, old_path, new_path):

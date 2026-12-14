@@ -2,9 +2,10 @@ $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $LogDir = Join-Path $PSScriptRoot "logs"
-$MysqlService = if ($env:UNIFILEHUB_MYSQL_SERVICE) { $env:UNIFILEHUB_MYSQL_SERVICE } else { "mysql8" }
 $MysqlHost = "127.0.0.1"
 $MysqlPort = 3306
+$MysqldExe = if ($env:UNIFILEHUB_MYSQLD_EXE) { $env:UNIFILEHUB_MYSQLD_EXE } else { "D:\MySQL\bin\mysqld.exe" }
+$MysqlIni = if ($env:UNIFILEHUB_MYSQL_INI) { $env:UNIFILEHUB_MYSQL_INI } else { "D:\MySQL\my.ini" }
 $ClientExe = if ($env:UNIFILEHUB_CLIENT_EXE) { $env:UNIFILEHUB_CLIENT_EXE } else { "E:\APP\UniFileHub\UniFileHub.exe" }
 
 $Services = @(
@@ -33,124 +34,69 @@ function Test-TcpPort($HostName, $Port, $TimeoutMs) {
     }
 }
 
-function Get-MysqlService {
-    $service = Get-Service -Name $MysqlService -ErrorAction SilentlyContinue
-    if (-not $service) {
-        throw "MySQL service '$MysqlService' was not found. Set UNIFILEHUB_MYSQL_SERVICE if your service name is different."
+# Starts mysqld directly as a console process instead of managing the Windows
+# service, so no elevation is needed and mysqld is never force-killed by us.
+function Start-MysqlConsole {
+    if (Test-TcpPort $MysqlHost $MysqlPort 400) {
+        Write-Host ("MySQL already listening on {0}:{1}; skipping mysqld start." -f $MysqlHost, $MysqlPort)
+        return
     }
 
-    $startType = $null
-    try { $startType = $service.StartType } catch { }
-    if ($startType -eq "Disabled") {
-        throw "MySQL service '$MysqlService' is disabled. Run: Set-Service '$MysqlService' -StartupType Manual"
+    # Leftover mysqld processes (crashed mid-start, or from manual runs) hold
+    # locks on the data files and block a fresh start; clean them up first.
+    # Run through cmd.exe so taskkill's stderr chatter cannot trip $ErrorActionPreference.
+    $stale = Get-Process -Name mysqld -ErrorAction SilentlyContinue
+    if ($stale) {
+        Write-Host ("Killing {0} stale mysqld process(es) before starting a fresh one..." -f $stale.Count)
+        & cmd.exe /c "taskkill /IM mysqld.exe /T /F >nul 2>&1"
+        Start-Sleep -Seconds 2
     }
 
-    return $service
-}
-
-function Wait-ServiceStopped($Service, $TimeoutSeconds) {
-    try {
-        $Service.WaitForStatus("Stopped", [TimeSpan]::FromSeconds($TimeoutSeconds))
-        return $true
-    } catch {
-        return $false
-    }
-}
-
-# Issues the start request without blocking, so the cleanup pass below overlaps with MySQL booting.
-function Start-MysqlKickoff($Service) {
-    if ($Service.Status -in @("Running", "StartPending")) {
-        return $Service
+    if (-not (Test-Path $MysqldExe)) {
+        throw "mysqld.exe was not found: $MysqldExe. Set UNIFILEHUB_MYSQLD_EXE if MySQL lives elsewhere."
     }
 
-    if ($Service.Status -eq "StopPending") {
-        Write-Host "MySQL service is still stopping; waiting up to 60 seconds for it to settle..."
-        if (-not (Wait-ServiceStopped $Service 60)) {
-            Write-Host "MySQL is stuck stopping, sending a stop request..."
-            try {
-                $Service.Stop()
-            } catch {
-                Write-Host ("MySQL stop request failed: {0}" -f $_.Exception.Message)
-            }
+    if (-not (Test-Path $MysqlIni)) {
+        throw "my.ini was not found: $MysqlIni. Set UNIFILEHUB_MYSQL_INI if the config lives elsewhere."
+    }
 
-            if (-not (Wait-ServiceStopped $Service 15)) {
-                Write-Host "Warning: MySQL did not stop cleanly, force-killing mysqld.exe..."
-                & taskkill.exe /IM mysqld.exe /T /F *>$null
-                Start-Sleep -Seconds 3
-            }
+    $stdout = Join-Path $LogDir "mysql.console.log"
+    $stderr = Join-Path $LogDir "mysql.console.err.log"
+
+    Write-Host ("Starting mysqld directly: {0} --defaults-file={1} --console" -f $MysqldExe, $MysqlIni)
+    $process = Start-Process `
+        -FilePath $MysqldExe `
+        -ArgumentList @("--defaults-file=$MysqlIni", "--console") `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $stdout `
+        -RedirectStandardError $stderr `
+        -PassThru
+
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and -not $process.HasExited) {
+        if (Test-TcpPort $MysqlHost $MysqlPort 400) {
+            Write-Host ("MySQL is ready. PID: {0}" -f $process.Id)
+            return
         }
 
-        $Service.Refresh()
+        Start-Sleep -Milliseconds 500
     }
 
-    Write-Host ("Requesting start of MySQL service {0}..." -f $MysqlService)
-    try {
-        $Service.Start()
-    } catch {
-        Write-Host ("MySQL start request failed (will be retried): {0}" -f $_.Exception.Message)
-    }
-
-    return $Service
-}
-
-function Wait-MysqlReady($Service) {
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
-        if ($attempt -gt 1) {
-            Write-Host ("Retrying MySQL start (attempt {0} of 2)..." -f $attempt)
-            try {
-                $Service.Start()
-            } catch {
-                Write-Host ("MySQL start request failed: {0}" -f $_.Exception.Message)
-            }
-        }
-
-        if ($Service.Status -ne "Running") {
-            try {
-                $Service.WaitForStatus("Running", [TimeSpan]::FromSeconds(60))
-            } catch {
-                $Service.Refresh()
-                Write-Host ("MySQL did not reach Running within 60 seconds (status: {0})." -f $Service.Status)
-                continue
-            }
-        }
-
-        # Wait for TCP readiness, watching for mysqld crashing back to Stopped.
-        $crashed = $false
-        $deadline = (Get-Date).AddSeconds(90)
-        while ((Get-Date) -lt $deadline) {
-            $Service.Refresh()
-            if ($Service.Status -eq "Stopped") {
-                Write-Host "MySQL exited while starting (mysqld crashed?)."
-                $crashed = $true
-                break
-            }
-
-            if (Test-TcpPort $MysqlHost $MysqlPort 400) {
-                Write-Host "MySQL is ready."
-                return
-            }
-
-            Start-Sleep -Milliseconds 500
-        }
-
-        # Service is running but the port never opened; retrying will not help.
-        if (-not $crashed) {
+    # mysqld normally becomes ready within seconds; the log tail explains any failure.
+    $logTail = ""
+    foreach ($logFile in @($stderr, $stdout, "D:\MySQL\Data\mysql.err")) {
+        $lines = Get-Content $logFile -Tail 3 -ErrorAction SilentlyContinue
+        if ($lines) {
+            $logTail = (" Last log lines from {0}: {1}" -f $logFile, (($lines -join " / ") -replace "\s+", " "))
             break
         }
     }
 
-    $Service.Refresh()
-    $portHint = ""
-    $listener = Get-NetTCPConnection -LocalPort $MysqlPort -State Listen -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($listener) {
-        $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
-        if ($owner) {
-            $portHint = (" Port {0} is currently held by PID {1} ({2})." -f $MysqlPort, $owner.Id, $owner.ProcessName)
-        }
+    if ($process.HasExited) {
+        throw ("mysqld exited during startup (exit code {0}).{1}" -f $process.ExitCode, $logTail)
     }
 
-    throw ("MySQL on {0}:{1} did not become ready (service status: {2}).{3} Check the MySQL error log and Windows Event Viewer." -f $MysqlHost, $MysqlPort, $Service.Status, $portHint)
+    throw ("mysqld did not open {0}:{1} within 60 seconds.{2}" -f $MysqlHost, $MysqlPort, $logTail)
 }
 
 function Resolve-PythonExe {
@@ -270,13 +216,10 @@ function Start-UniFileHubClient {
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
-$mysqlService = Get-MysqlService
-$mysqlService = Start-MysqlKickoff $mysqlService
+Start-MysqlConsole
 
 Write-Host "Cleaning stale UniFileHub services..."
 & (Join-Path $PSScriptRoot "win_stop_all_silent.ps1") -SkipMysql -Quiet
-
-Wait-MysqlReady $mysqlService
 
 $pythonExe = Resolve-PythonExe
 

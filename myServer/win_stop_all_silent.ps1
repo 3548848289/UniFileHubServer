@@ -7,7 +7,11 @@ param(
 $ErrorActionPreference = "Continue"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$MysqlService = if ($env:UNIFILEHUB_MYSQL_SERVICE) { $env:UNIFILEHUB_MYSQL_SERVICE } else { "mysql8" }
+$MysqlAdminExe = if ($env:UNIFILEHUB_MYSQL_ADMIN_EXE) { $env:UNIFILEHUB_MYSQL_ADMIN_EXE } else { "D:\MySQL\bin\mysqladmin.exe" }
+$MysqlHost = "127.0.0.1"
+$MysqlPort = 3306
+$MysqlUser = if ($env:UNIFILEHUB_MYSQL_USER) { $env:UNIFILEHUB_MYSQL_USER } else { "root" }
+$MysqlPassword = if ($env:UNIFILEHUB_MYSQL_PASSWORD) { $env:UNIFILEHUB_MYSQL_PASSWORD } else { "Mysql20039248" }
 $Ports = @(5000, 5001, 5002, 5005, 5006)
 $UdpPorts = @(15000)
 $ServiceScripts = @(
@@ -166,20 +170,31 @@ if ($stillListening.Count -gt 0) {
     Write-Status ("Warning: ports still listening after stop: {0}" -f ($stillListening -join ", "))
 }
 
-if (-not $SkipMysql -and $env:UNIFILEHUB_STOP_MYSQL -eq "1") {
-    $service = Get-Service -Name $MysqlService -ErrorAction SilentlyContinue
-    if ($service -and $service.Status -ne "Stopped") {
-        Write-Status ("Stopping MySQL service {0}..." -f $MysqlService)
-        try {
-            Stop-Service -Name $MysqlService -ErrorAction Stop
-            $service.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(45))
-            Write-Status "MySQL stopped."
-        } catch {
-            Write-Status ("Warning: failed to stop MySQL service {0}: {1}" -f $MysqlService, $_.Exception.Message)
+if (-not $SkipMysql) {
+    if (-not (Get-Process -Name mysqld -ErrorAction SilentlyContinue)) {
+        Write-Status "mysqld.exe is not running."
+    } elseif (Test-Path $MysqlAdminExe) {
+        # A clean shutdown via mysqladmin avoids crash recovery on the next start.
+        Write-Status "Requesting a clean mysqld shutdown via mysqladmin..."
+        & $MysqlAdminExe --host=$MysqlHost --port=$MysqlPort --user=$MysqlUser --password=$MysqlPassword shutdown *>$null
+
+        $deadline = (Get-Date).AddSeconds(45)
+        while ((Get-Date) -lt $deadline -and (Get-Process -Name mysqld -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 500
         }
+
+        if (Get-Process -Name mysqld -ErrorAction SilentlyContinue) {
+            Write-Status "Warning: mysqld did not exit within 45 seconds, force-killing it. The next start will run crash recovery."
+            & taskkill.exe /IM mysqld.exe /T /F *>$null
+        } else {
+            Write-Status "MySQL stopped cleanly."
+        }
+    } else {
+        Write-Status ("Warning: mysqladmin.exe not found at {0}, force-killing mysqld.exe..." -f $MysqlAdminExe)
+        & taskkill.exe /IM mysqld.exe /T /F *>$null
     }
-} elseif (-not $SkipMysql) {
-    Write-Status "Keeping MySQL running. Set UNIFILEHUB_STOP_MYSQL=1 if you want the stop script to stop it."
+} else {
+    Write-Status "Skipping MySQL (-SkipMysql)."
 }
 
 Write-Status "UniFileHub services stopped."
