@@ -31,6 +31,7 @@ COPY . /app
 
 RUN mkdir -p /var/www/unifilehub \
     && cp -r /app/web/* /var/www/unifilehub/ \
+    && rm -f /etc/nginx/sites-enabled/default \
     && cp /app/nginx/unifilehub.conf /etc/nginx/conf.d/default.conf
 
 RUN chmod +x /app/myServer/docker_start_all.sh \
